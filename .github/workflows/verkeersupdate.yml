@@ -9,12 +9,47 @@ permissions:
 jobs:
   verkeerscontrole:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
 
     steps:
       - name: Bestanden ophalen
         uses: actions/checkout@v6
 
       - name: Verkeersdatabase controleren
+        run: python3 -m json.tool verkeersstatus.json
+
+      - name: Verkeersbronnen testen
         run: |
-          python3 -m json.tool verkeersstatus.json
-          echo "Verkeersdatabase succesvol gecontroleerd"
+          python3 <<'PY'
+          import urllib.request
+          import sys
+
+          sources = {
+              "Mont Blanctunnel": "https://www.atmb.com/info-trafic-a40-rn205/attente-tunnel-du-mont-blanc/",
+              "Frejustunnel": "https://www.sftrf.fr/webcams-infos-pratiques/",
+              "Simplonpas": "https://www.tcs.ch/de/tools/verkehrsinfo-verkehrslage/simplon-pass.php"
+          }
+
+          failed = False
+
+          for name, url in sources.items():
+              print(f"Controle: {name}")
+              try:
+                  request = urllib.request.Request(
+                      url,
+                      headers={"User-Agent": "TruckBan-Europe/1.0"}
+                  )
+                  with urllib.request.urlopen(request, timeout=30) as response:
+                      data = response.read(1024)
+                      print(f"HTTP-status: {response.status}")
+                      print(f"Content-type: {response.headers.get('Content-Type')}")
+                      if not data:
+                          raise ValueError("Lege reactie")
+                      print(f"BEREIKBAAR: {name}")
+              except Exception as error:
+                  failed = True
+                  print(f"FOUT: {name}: {error}")
+
+          if failed:
+              sys.exit(1)
+          PY
