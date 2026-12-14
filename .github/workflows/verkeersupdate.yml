@@ -24,6 +24,10 @@ jobs:
         run: |
           python3 <<'PY'
           import os
+          import gzip
+          import zlib
+          import io
+          import zipfile
           import urllib.request
           import urllib.error
           import xml.etree.ElementTree as ET
@@ -38,7 +42,7 @@ jobs:
           body = """<?xml version="1.0" encoding="utf-8"?>
           <soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/">
             <soap:Body>
-              <d2LogicalModel xmlns="http://datex2.eu/schema/2/2_0" modelBaseVersion="2">
+              <d2LogicalModel xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" modelBaseVersion="2" xmlns="http://datex2.eu/schema/2/2_0">
                 <exchange>
                   <supplierIdentification>
                     <country>ch</country>
@@ -62,6 +66,8 @@ jobs:
           headers = {
               "Authorization": "Bearer " + key,
               "Content-Type": "text/xml; charset=utf-8",
+              "Accept": "application/xml, text/xml, */*",
+              "Accept-Encoding": "gzip, deflate",
               "SOAPAction": "http://opentransportdata.swiss/TDP/Soap_Datex2/Pull/v1/pullTrafficMessages"
           }
 
@@ -75,11 +81,54 @@ jobs:
           try:
               with urllib.request.urlopen(request, timeout=60) as response:
                   data = response.read()
+                  encoding = response.headers.get("Content-Encoding", "").lower()
+                  content_type = response.headers.get("Content-Type", "")
                   print("HTTP-status:", response.status)
+                  print("Content-Type:", content_type)
+                  print("Content-Encoding:", encoding or "geen")
+                  print("Ontvangen bytes:", len(data))
           except urllib.error.HTTPError as error:
               raise SystemExit(f"API-fout: HTTP {error.code}")
 
-          root = ET.fromstring(data)
+          if data.startswith(b"\x1f\x8b"):
+              data = gzip.decompress(data)
+              print("GZIP succesvol uitgepakt")
+
+          elif encoding == "deflate":
+              try:
+                  data = zlib.decompress(data)
+              except zlib.error:
+                  data = zlib.decompress(data, -zlib.MAX_WBITS)
+              print("DEFLATE succesvol uitgepakt")
+
+          if zipfile.is_zipfile(io.BytesIO(data)):
+              with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                  files = [
+                      name for name in archive.namelist()
+                      if name.lower().endswith(".xml")
+                  ]
+                  if len(files) != 1:
+                      raise SystemExit("ZIP bevat niet precies één XML-bestand")
+                  data = archive.read(files[0])
+                  print("ZIP succesvol uitgepakt")
+
+          print("Uitgepakte bytes:", len(data))
+
+          try:
+              root = ET.fromstring(data)
+          except ET.ParseError:
+              sample = data.lstrip()
+
+              if sample.startswith((b"{", b"[")):
+                  print("Antwoordformaat: JSON")
+              elif sample.lower().startswith((b"<!doctype html", b"<html")):
+                  print("Antwoordformaat: HTML")
+              elif sample.startswith(b"--"):
+                  print("Antwoordformaat: mogelijk multipart")
+              else:
+                  print("Antwoordformaat: onbekend")
+
+              raise SystemExit("XML-verwerking nog niet geslaagd")
 
           def local_name(tag):
               return tag.split("}")[-1]
@@ -89,11 +138,10 @@ jobs:
           if "Fault" in tags:
               raise SystemExit("SOAP-fout ontvangen")
 
-          if "d2LogicalModel" not in tags and "payloadPublication" not in tags:
-              raise SystemExit("Onverwachte API-reactie")
+          if "payloadPublication" not in tags:
+              raise SystemExit("Geen verkeerspublicatie ontvangen")
 
           print("API-VERBINDING GESLAAGD")
-          print("Ontvangen bytes:", len(data))
           print("Aantal verkeerssituaties:", tags.count("situation"))
           print("Aantal verkeersmeldingen:", tags.count("situationRecord"))
           PY
