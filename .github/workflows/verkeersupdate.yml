@@ -88,6 +88,7 @@ jobs:
 
           if data.startswith(b"\x1f\x8b"):
               data = gzip.decompress(data)
+              print("GZIP succesvol uitgepakt")
 
           root = ET.fromstring(data)
           now = datetime.now(timezone.utc)
@@ -167,6 +168,7 @@ jobs:
 
           print("API-VERBINDING GESLAAGD")
           print("Totaal verkeersrecords:", len(records))
+          print("Controletijd UTC:", now.isoformat())
 
           for location in database["locations"]:
               counts = Counter()
@@ -288,5 +290,64 @@ jobs:
 
           print("")
           print("STATUSANALYSE VOLTOOID")
+
+          print("")
+          print("UITGEBREIDE VERKEERSCATEGORIEEN")
+
+          for location in database["locations"]:
+              extensions = Counter()
+              field_names = Counter()
+              record_types = Counter()
+
+              for record, refs in prepared:
+                  if not any(
+                      location["tmcCode"] in codes
+                      for version, codes, element in refs
+                  ):
+                      continue
+
+                  record_types.update([
+                      record.attrib.get(
+                          "{http://www.w3.org/2001/XMLSchema-instance}type",
+                          "unknown"
+                      )
+                  ])
+
+                  field_names.update({
+                      local_name(e.tag)
+                      for e in record.iter()
+                  })
+
+                  for element in record.iter():
+                      if local_name(element.tag) != "elementEnumerationExtension":
+                          continue
+
+                      names = values(element, "element")
+                      categories = values(element, "value")
+
+                      for name in names:
+                          for category in categories:
+                              if (
+                                  name.isidentifier()
+                                  and category.isidentifier()
+                              ):
+                                  extensions[name + ": " + category] += 1
+
+              print("")
+              print("LOCATIE:", location["name"])
+              print("Recordtypen:", dict(record_types))
+              print("Uitgebreide categorieen:", dict(extensions))
+
+              for field, count in sorted(field_names.items()):
+                  if any(word in field.lower() for word in (
+                      "time", "period", "validity",
+                      "closure", "restriction",
+                      "maintenance", "traffic",
+                      "management", "delay", "winter"
+                  )):
+                      print(field + ":", count)
+
+          print("")
+          print("UITGEBREIDE ANALYSE VOLTOOID")
           print("Verkeersdatabase niet gewijzigd")
           PY
