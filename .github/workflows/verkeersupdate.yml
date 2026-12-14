@@ -18,7 +18,7 @@ jobs:
       - name: Verkeersdatabase controleren
         run: python3 -m json.tool verkeersstatus.json
 
-      - name: Zwitserse verkeersmeldingen filteren
+      - name: Verkeersmeldingen analyseren
         env:
           SWISS_TRAFFIC_API_KEY: ${{ secrets.SWISS_TRAFFIC_API_KEY }}
         run: |
@@ -93,8 +93,22 @@ jobs:
 
           def normalize(text):
               text = unicodedata.normalize("NFKD", text)
-              text = "".join(c for c in text if not unicodedata.combining(c))
-              return " ".join(text.lower().replace("-", " ").split())
+              text = "".join(
+                  c for c in text
+                  if not unicodedata.combining(c)
+              )
+              return " ".join(
+                  text.lower().replace("-", " ").split()
+              )
+
+          def values(record, field):
+              return [
+                  e.text.strip()
+                  for e in record.iter()
+                  if local_name(e.tag) == field
+                  and e.text
+                  and e.text.strip()
+              ]
 
           locations = {
               "Simplonpas": [
@@ -114,43 +128,121 @@ jobs:
               ]
           }
 
+          categories = {
+              "Mogelijke afsluiting": [
+                  "gesperrt", "geschlossen",
+                  "ferme", "fermeture",
+                  "chiuso", "chiusura"
+              ],
+              "Mogelijke file": [
+                  "stau", "stockender verkehr",
+                  "bouchon", "embouteillage",
+                  "coda", "traffico intenso"
+              ],
+              "Mogelijke wegwerkzaamheden": [
+                  "baustelle", "bauarbeiten",
+                  "travaux", "lavori", "cantiere"
+              ],
+              "Mogelijk ongeval": [
+                  "unfall", "accident", "incidente"
+              ],
+              "Mogelijke sneeuwkettingmelding": [
+                  "schneeketten",
+                  "chaines a neige",
+                  "catene da neve"
+              ],
+              "Mogelijke wachttijd": [
+                  "wartezeit", "temps d attente",
+                  "temps d'attente", "tempo di attesa"
+              ]
+          }
+
           records = [
               e for e in root.iter()
               if local_name(e.tag) == "situationRecord"
           ]
 
-          versions = sorted({
-              e.text.strip()
-              for e in root.iter()
-              if local_name(e.tag) == "alertCLocationTableVersion"
-              and e.text
-          })
-
           print("API-VERBINDING GESLAAGD")
           print("Totaal verkeersrecords:", len(records))
-          print("TMC-versies:", ", ".join(versions) or "Onbekend")
 
           for name, keywords in locations.items():
-              matches = []
+              matches = [
+                  r for r in records
+                  if any(
+                      normalize(word) in normalize(
+                          " ".join(r.itertext())
+                      )
+                      for word in keywords
+                  )
+              ]
 
-              for record in records:
+              candidates = []
+              cancelled = 0
+
+              for record in matches:
                   text = normalize(" ".join(record.itertext()))
 
-                  if any(normalize(word) in text for word in keywords):
-                      matches.append(record)
+                  revoked = (
+                      any(
+                          v.lower() in ("true", "1")
+                          for v in values(record, "cancel")
+                      )
+                      or any(
+                          word in text
+                          for word in (
+                              "aufgehoben:",
+                              "revoque:",
+                              "revocato:"
+                          )
+                      )
+                  )
+
+                  if revoked:
+                      cancelled += 1
+                      continue
+
+                  if "suspended" in values(
+                      record, "validityStatus"
+                  ):
+                      continue
+
+                  candidates.append(record)
 
               print("")
               print("LOCATIE:", name)
-              print("Mogelijk relevante meldingen:", len(matches))
+              print("Gevonden records:", len(matches))
+              print("Ingetrokken records:", cancelled)
+              print("Resterende kandidaten:", len(candidates))
 
-              for record in matches[:10]:
-                  record_type = record.attrib.get(
-                      "{http://www.w3.org/2001/XMLSchema-instance}type",
-                      "Onbekend"
+              fields = {
+                  "Starttijd": "overallStartTime",
+                  "Eindtijd": "overallEndTime",
+                  "Rijrichting": "alertCDirectionCoded",
+                  "Locatiecode": "specificLocation",
+                  "Geldigheidsstatus": "validityStatus"
+              }
+
+              for label, field in fields.items():
+                  count = sum(
+                      bool(values(r, field))
+                      for r in candidates
                   )
-                  print("Meldingstype:", record_type)
+                  print(label + " beschikbaar:", count)
+
+              for label, words in categories.items():
+                  count = sum(
+                      any(
+                          normalize(word) in normalize(
+                              " ".join(r.itertext())
+                          )
+                          for word in words
+                      )
+                      for r in candidates
+                  )
+                  print(label + ":", count)
 
           print("")
-          print("FILTERTEST VOLTOOID")
+          print("ANALYSE VOLTOOID")
           print("Verkeersdatabase niet gewijzigd")
+          print("Bron: FEDRO Traffic Data Platform")
           PY
