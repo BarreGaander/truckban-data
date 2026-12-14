@@ -1,0 +1,20 @@
+name: TruckBan Europe Live Verkeer
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verkeerscontrole:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Bestanden ophalen
+        uses: actions/checkout@v6
+
+      - name: Verkeersdatabase controleren
+        run: |
+          python3 -m json.tool verkeersstatus.json
+          echo "Verkeersdatabase succesvol gecontroleerd"
