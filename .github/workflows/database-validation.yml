@@ -1,0 +1,20 @@
+name: TruckBan Europe Public Database Validation
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '*.json'
+      - 'validate_data.py'
+      - '.github/workflows/database-validation.yml'
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: python3 validate_data.py
