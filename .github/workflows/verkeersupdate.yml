@@ -18,38 +18,82 @@ jobs:
       - name: Verkeersdatabase controleren
         run: python3 -m json.tool verkeersstatus.json
 
-      - name: Verkeersbronnen testen
+      - name: Zwitserse verkeersgegevens ophalen
+        env:
+          SWISS_TRAFFIC_API_KEY: ${{ secrets.SWISS_TRAFFIC_API_KEY }}
         run: |
           python3 <<'PY'
+          import os
           import urllib.request
-          import sys
+          import urllib.error
+          import xml.etree.ElementTree as ET
 
-          sources = {
-              "Mont Blanctunnel": "https://www.atmb.com/info-trafic-a40-rn205/attente-tunnel-du-mont-blanc/",
-              "Frejustunnel": "https://www.sftrf.fr/webcams-infos-pratiques/",
-              "Simplonpas": "https://www.tcs.ch/de/tools/verkehrsinfo-verkehrslage/simplon-pass.php"
+          key = os.environ.get("SWISS_TRAFFIC_API_KEY", "").strip()
+
+          if not key:
+              raise SystemExit("API-sleutel ontbreekt")
+
+          url = "https://api.opentransportdata.swiss/TDP/Soap_Datex2/TrafficSituations/Pull"
+
+          body = """<?xml version="1.0" encoding="utf-8"?>
+          <soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/">
+            <soap:Body>
+              <d2LogicalModel xmlns="http://datex2.eu/schema/2/2_0" modelBaseVersion="2">
+                <exchange>
+                  <supplierIdentification>
+                    <country>ch</country>
+                    <nationalIdentifier>FEDRO</nationalIdentifier>
+                  </supplierIdentification>
+                  <subscription>
+                    <operatingMode>operatingMode1</operatingMode>
+                    <subscriptionStartTime>2025-05-01T08:00:00.00+01:00</subscriptionStartTime>
+                    <subscriptionState>active</subscriptionState>
+                    <updateMethod>singleElementUpdate</updateMethod>
+                    <target>
+                      <address></address>
+                      <protocol>http</protocol>
+                    </target>
+                  </subscription>
+                </exchange>
+              </d2LogicalModel>
+            </soap:Body>
+          </soap:Envelope>"""
+
+          headers = {
+              "Authorization": "Bearer " + key,
+              "Content-Type": "text/xml; charset=utf-8",
+              "SOAPAction": "http://opentransportdata.swiss/TDP/Soap_Datex2/Pull/v1/pullTrafficMessages"
           }
 
-          failed = False
+          request = urllib.request.Request(
+              url,
+              data=body.encode("utf-8"),
+              headers=headers,
+              method="POST"
+          )
 
-          for name, url in sources.items():
-              print(f"Controle: {name}")
-              try:
-                  request = urllib.request.Request(
-                      url,
-                      headers={"User-Agent": "TruckBan-Europe/1.0"}
-                  )
-                  with urllib.request.urlopen(request, timeout=30) as response:
-                      data = response.read(1024)
-                      print(f"HTTP-status: {response.status}")
-                      print(f"Content-type: {response.headers.get('Content-Type')}")
-                      if not data:
-                          raise ValueError("Lege reactie")
-                      print(f"BEREIKBAAR: {name}")
-              except Exception as error:
-                  failed = True
-                  print(f"FOUT: {name}: {error}")
+          try:
+              with urllib.request.urlopen(request, timeout=60) as response:
+                  data = response.read()
+                  print("HTTP-status:", response.status)
+          except urllib.error.HTTPError as error:
+              raise SystemExit(f"API-fout: HTTP {error.code}")
 
-          if failed:
-              sys.exit(1)
+          root = ET.fromstring(data)
+
+          def local_name(tag):
+              return tag.split("}")[-1]
+
+          tags = [local_name(e.tag) for e in root.iter()]
+
+          if "Fault" in tags:
+              raise SystemExit("SOAP-fout ontvangen")
+
+          if "d2LogicalModel" not in tags and "payloadPublication" not in tags:
+              raise SystemExit("Onverwachte API-reactie")
+
+          print("API-VERBINDING GESLAAGD")
+          print("Ontvangen bytes:", len(data))
+          print("Aantal verkeerssituaties:", tags.count("situation"))
+          print("Aantal verkeersmeldingen:", tags.count("situationRecord"))
           PY
