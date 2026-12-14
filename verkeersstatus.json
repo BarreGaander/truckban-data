@@ -1,0 +1,48 @@
+{
+  "schemaVersion": 1,
+  "updatedAt": null,
+  "locations": [
+    {
+      "id": "mont_blanc",
+      "name": "Mont Blanctunnel",
+      "countries": ["IT", "FR"],
+      "status": "UNKNOWN"
+    },
+    {
+      "id": "frejus",
+      "name": "Fréjustunnel",
+      "countries": ["IT", "FR"],
+      "status": "UNKNOWN"
+    },
+    {
+      "id": "simplon",
+      "name": "Simplonpas",
+      "countries": ["CH", "IT"],
+      "status": "UNKNOWN"
+    },
+    {
+      "id": "gotthard",
+      "name": "Gotthardtunnel",
+      "countries": ["CH"],
+      "status": "UNKNOWN"
+    },
+    {
+      "id": "san_bernardino",
+      "name": "San Bernardinotunnel",
+      "countries": ["CH"],
+      "status": "UNKNOWN"
+    },
+    {
+      "id": "grand_saint_bernard",
+      "name": "Grote Sint-Bernardtunnel",
+      "countries": ["CH", "IT"],
+      "status": "UNKNOWN"
+    },
+    {
+      "id": "brenner",
+      "name": "Brennerpas",
+      "countries": ["AT", "IT"],
+      "status": "UNKNOWN"
+    }
+  ]
+}
