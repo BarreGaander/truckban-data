@@ -1,0 +1,54 @@
+{
+  "schemaVersion": 1,
+  "source": "ASTRA / FEDRO",
+  "country": "CH",
+  "countryId": 51,
+  "tableNumber": 9,
+  "supportedVersions": ["7.3", "7.4", "7.5", "7.6"],
+  "locations": [
+    {
+      "id": "simplon",
+      "name": "Simplonpas",
+      "road": "A9",
+      "type": "pass",
+      "tmcCode": 11311,
+      "segmentCodes": [1537],
+      "adjacentCodes": {
+        "7.3": [21702, 26033],
+        "7.4": [21702, 26033],
+        "7.5": [36493, 36494],
+        "7.6": [36493, 36494]
+      }
+    },
+    {
+      "id": "gotthard",
+      "name": "Gotthardtunnel",
+      "road": "A2",
+      "type": "tunnel",
+      "tmcCode": 11187,
+      "segmentCodes": [1434, 1435],
+      "adjacentCodes": [14913, 10460],
+      "separatePassCode": 11271
+    },
+    {
+      "id": "san_bernardino",
+      "name": "San Bernardinotunnel",
+      "road": "A13",
+      "type": "tunnel",
+      "tmcCode": 11177,
+      "segmentCodes": [1271, 1471],
+      "adjacentCodes": [10363, 26374],
+      "separatePassCode": 11283
+    },
+    {
+      "id": "grand_saint_bernard",
+      "name": "Grote Sint-Bernardtunnel",
+      "road": "H21",
+      "type": "tunnel",
+      "tmcCode": 12646,
+      "segmentCodes": [1384],
+      "adjacentCodes": [12645, 12628],
+      "separatePassCode": 12936
+    }
+  ]
+}
