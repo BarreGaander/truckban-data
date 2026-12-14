@@ -20,7 +20,7 @@ jobs:
           python3 -m json.tool verkeersstatus.json
           python3 -m json.tool tmc_locaties.json
 
-      - name: Officiele locatiecodes koppelen
+      - name: Verkeersstatus onderzoeken
         env:
           SWISS_TRAFFIC_API_KEY: ${{ secrets.SWISS_TRAFFIC_API_KEY }}
         run: |
@@ -30,6 +30,8 @@ jobs:
           import json
           import urllib.request
           import xml.etree.ElementTree as ET
+          import unicodedata
+          from datetime import datetime, timezone
           from collections import Counter
 
           key = os.environ.get("SWISS_TRAFFIC_API_KEY", "").strip()
@@ -88,6 +90,7 @@ jobs:
               data = gzip.decompress(data)
 
           root = ET.fromstring(data)
+          now = datetime.now(timezone.utc)
 
           def local_name(tag):
               return tag.split("}")[-1]
@@ -100,6 +103,24 @@ jobs:
                   and e.text
                   and e.text.strip()
               ]
+
+          def normalize(text):
+              text = unicodedata.normalize("NFKD", text)
+              return "".join(
+                  c for c in text
+                  if not unicodedata.combining(c)
+              ).lower()
+
+          def parse_date(value):
+              try:
+                  result = datetime.fromisoformat(
+                      value.replace("Z", "+00:00")
+                  )
+                  if result.tzinfo is None:
+                      return None
+                  return result
+              except ValueError:
+                  return None
 
           tags = [local_name(e.tag) for e in root.iter()]
 
@@ -138,76 +159,134 @@ jobs:
                       if code.isdigit()
                   }
 
-                  directions = values(
-                      element, "alertCDirectionCoded"
-                  )
-
-                  results.append((version, codes, directions))
+                  results.append((version, codes, element))
 
               return results
 
-          prepared = [(record, references(record)) for record in records]
+          prepared = [(r, references(r)) for r in records]
 
           print("API-VERBINDING GESLAAGD")
           print("Totaal verkeersrecords:", len(records))
-          print("Records met herkende TMC-tabel:",
-                sum(bool(refs) for record, refs in prepared))
 
           for location in database["locations"]:
-              direct = 0
-              nearby = 0
-              cancelled = 0
+              counts = Counter()
+              traffic_types = Counter()
               directions = Counter()
-              validity = Counter()
-
-              for record, refs in prepared:
-                  direct_match = False
-                  nearby_match = False
-                  matched_directions = set()
-
-                  for version, codes, dirs in refs:
-                      adjacent = location.get("adjacentCodes", [])
-
-                      if isinstance(adjacent, dict):
-                          adjacent = adjacent.get(version, [])
-
-                      surrounding = set(adjacent)
-                      surrounding.update(location.get("segmentCodes", []))
-
-                      if location["tmcCode"] in codes:
-                          direct_match = True
-                          matched_directions.update(dirs)
-
-                      elif codes & surrounding:
-                          nearby_match = True
-
-                  if not direct_match and not nearby_match:
-                      continue
-
-                  if any(
-                      v.lower() in ("true", "1")
-                      for v in values(record, "cancel")
-                  ):
-                      cancelled += 1
-                      continue
-
-                  if direct_match:
-                      direct += 1
-                      directions.update(matched_directions)
-                      validity.update(values(record, "validityStatus"))
-                  else:
-                      nearby += 1
 
               print("")
               print("LOCATIE:", location["name"])
-              print("TMC-code:", location["tmcCode"])
-              print("Directe locatiecode-matches:", direct)
-              print("Omgeving en wegsegmenten:", nearby)
-              print("Ingetrokken records:", cancelled)
+
+              for record, refs in prepared:
+                  matched = [
+                      element
+                      for version, codes, element in refs
+                      if location["tmcCode"] in codes
+                  ]
+
+                  if not matched:
+                      continue
+
+                  counts["Locatiecode gevonden"] += 1
+
+                  comments = []
+
+                  for element in record.iter():
+                      if local_name(element.tag) == "generalPublicComment":
+                          comments.extend(values(element, "value"))
+
+                  text = normalize(" ".join(comments))
+
+                  revoked = (
+                      any(
+                          v.lower() in ("true", "1")
+                          for v in values(record, "cancel")
+                      )
+                      or any(
+                          normalize(word) in text
+                          for word in (
+                              "Aufgehoben:",
+                              "Révoqué:",
+                              "Revocato:"
+                          )
+                      )
+                  )
+
+                  if revoked:
+                      counts["Ingetrokken"] += 1
+                      continue
+
+                  starts = values(record, "overallStartTime")
+                  ends = values(record, "overallEndTime")
+
+                  start = parse_date(starts[0]) if starts else None
+                  end = parse_date(ends[0]) if ends else None
+
+                  if end and end <= now:
+                      counts["Verlopen"] += 1
+                      continue
+
+                  if start and start > now:
+                      counts["Toekomstige melding"] += 1
+                      continue
+
+                  if "suspended" in values(record, "validityStatus"):
+                      counts["Opgeschort"] += 1
+                      continue
+
+                  counts["Te beoordelen kandidaat"] += 1
+
+                  if not end:
+                      counts["Zonder eindtijd"] += 1
+
+                  if any(word in text for word in (
+                      "gesperrt", "geschlossen", "fermeture",
+                      "ferme", "chiuso", "chiusura"
+                  )):
+                      counts["Mogelijke afsluiting"] += 1
+
+                  if any(word in text for word in (
+                      "bauarbeiten", "baustelle",
+                      "travaux", "lavori", "cantiere"
+                  )):
+                      counts["Mogelijke werkzaamheden"] += 1
+
+                  if any(word in text for word in (
+                      "schneeketten", "chaines a neige",
+                      "catene da neve"
+                  )):
+                      counts["Mogelijke sneeuwkettingmelding"] += 1
+
+                  if any(word in text for word in (
+                      "wartezeit", "temps d'attente",
+                      "tempo di attesa"
+                  )):
+                      counts["Mogelijke wachttijd"] += 1
+
+                  traffic_types.update(
+                      values(record, "abnormalTrafficType")
+                  )
+
+                  record_directions = set()
+
+                  for element in matched:
+                      record_directions.update(
+                          values(element, "alertCDirectionCoded")
+                      )
+
+                  directions.update(record_directions)
+
+              for label, count in counts.items():
+                  print(label + ":", count)
+
+              print("Verkeerstypen:", dict(traffic_types))
               print("Rijrichtingcodes:", dict(directions))
-              print("Geldigheidsstatus:", dict(validity))
+
+              if not counts:
+                  print("Geen directe locatiecode gevonden")
+
+              print("Tunnelstatus: NOG NIET BEVESTIGD")
 
           print("")
-          print("TMC-TEST VOLTOOID")
+          print("STATUSANALYSE VOLTOOID")
           print("Verkeersdatabase niet gewijzigd")
           PY
