@@ -18,19 +18,16 @@ jobs:
       - name: Verkeersdatabase controleren
         run: python3 -m json.tool verkeersstatus.json
 
-      - name: Zwitserse verkeersgegevens ophalen
+      - name: Zwitserse verkeersmeldingen filteren
         env:
           SWISS_TRAFFIC_API_KEY: ${{ secrets.SWISS_TRAFFIC_API_KEY }}
         run: |
           python3 <<'PY'
           import os
           import gzip
-          import zlib
-          import io
-          import zipfile
           import urllib.request
-          import urllib.error
           import xml.etree.ElementTree as ET
+          import unicodedata
 
           key = os.environ.get("SWISS_TRAFFIC_API_KEY", "").strip()
 
@@ -66,8 +63,7 @@ jobs:
           headers = {
               "Authorization": "Bearer " + key,
               "Content-Type": "text/xml; charset=utf-8",
-              "Accept": "application/xml, text/xml, */*",
-              "Accept-Encoding": "gzip, deflate",
+              "Accept-Encoding": "gzip",
               "SOAPAction": "http://opentransportdata.swiss/TDP/Soap_Datex2/Pull/v1/pullTrafficMessages"
           }
 
@@ -78,70 +74,83 @@ jobs:
               method="POST"
           )
 
-          try:
-              with urllib.request.urlopen(request, timeout=60) as response:
-                  data = response.read()
-                  encoding = response.headers.get("Content-Encoding", "").lower()
-                  content_type = response.headers.get("Content-Type", "")
-                  print("HTTP-status:", response.status)
-                  print("Content-Type:", content_type)
-                  print("Content-Encoding:", encoding or "geen")
-                  print("Ontvangen bytes:", len(data))
-          except urllib.error.HTTPError as error:
-              raise SystemExit(f"API-fout: HTTP {error.code}")
+          with urllib.request.urlopen(request, timeout=60) as response:
+              data = response.read()
+              print("HTTP-status:", response.status)
 
           if data.startswith(b"\x1f\x8b"):
               data = gzip.decompress(data)
-              print("GZIP succesvol uitgepakt")
 
-          elif encoding == "deflate":
-              try:
-                  data = zlib.decompress(data)
-              except zlib.error:
-                  data = zlib.decompress(data, -zlib.MAX_WBITS)
-              print("DEFLATE succesvol uitgepakt")
-
-          if zipfile.is_zipfile(io.BytesIO(data)):
-              with zipfile.ZipFile(io.BytesIO(data)) as archive:
-                  files = [
-                      name for name in archive.namelist()
-                      if name.lower().endswith(".xml")
-                  ]
-                  if len(files) != 1:
-                      raise SystemExit("ZIP bevat niet precies één XML-bestand")
-                  data = archive.read(files[0])
-                  print("ZIP succesvol uitgepakt")
-
-          print("Uitgepakte bytes:", len(data))
-
-          try:
-              root = ET.fromstring(data)
-          except ET.ParseError:
-              sample = data.lstrip()
-
-              if sample.startswith((b"{", b"[")):
-                  print("Antwoordformaat: JSON")
-              elif sample.lower().startswith((b"<!doctype html", b"<html")):
-                  print("Antwoordformaat: HTML")
-              elif sample.startswith(b"--"):
-                  print("Antwoordformaat: mogelijk multipart")
-              else:
-                  print("Antwoordformaat: onbekend")
-
-              raise SystemExit("XML-verwerking nog niet geslaagd")
+          root = ET.fromstring(data)
 
           def local_name(tag):
               return tag.split("}")[-1]
 
           tags = [local_name(e.tag) for e in root.iter()]
 
-          if "Fault" in tags:
-              raise SystemExit("SOAP-fout ontvangen")
+          if "Fault" in tags or "payloadPublication" not in tags:
+              raise SystemExit("Ongeldige verkeerspublicatie")
 
-          if "payloadPublication" not in tags:
-              raise SystemExit("Geen verkeerspublicatie ontvangen")
+          def normalize(text):
+              text = unicodedata.normalize("NFKD", text)
+              text = "".join(c for c in text if not unicodedata.combining(c))
+              return " ".join(text.lower().replace("-", " ").split())
+
+          locations = {
+              "Simplonpas": [
+                  "simplon", "sempione"
+              ],
+              "Gotthardtunnel": [
+                  "gotthard", "gottardo", "gothard"
+              ],
+              "San Bernardinotunnel": [
+                  "san bernardino", "s. bernardino"
+              ],
+              "Grote Sint-Bernardtunnel": [
+                  "grand saint bernard",
+                  "gran san bernardo",
+                  "grosser sankt bernhard",
+                  "grosser st. bernhard"
+              ]
+          }
+
+          records = [
+              e for e in root.iter()
+              if local_name(e.tag) == "situationRecord"
+          ]
+
+          versions = sorted({
+              e.text.strip()
+              for e in root.iter()
+              if local_name(e.tag) == "alertCLocationTableVersion"
+              and e.text
+          })
 
           print("API-VERBINDING GESLAAGD")
-          print("Aantal verkeerssituaties:", tags.count("situation"))
-          print("Aantal verkeersmeldingen:", tags.count("situationRecord"))
+          print("Totaal verkeersrecords:", len(records))
+          print("TMC-versies:", ", ".join(versions) or "Onbekend")
+
+          for name, keywords in locations.items():
+              matches = []
+
+              for record in records:
+                  text = normalize(" ".join(record.itertext()))
+
+                  if any(normalize(word) in text for word in keywords):
+                      matches.append(record)
+
+              print("")
+              print("LOCATIE:", name)
+              print("Mogelijk relevante meldingen:", len(matches))
+
+              for record in matches[:10]:
+                  record_type = record.attrib.get(
+                      "{http://www.w3.org/2001/XMLSchema-instance}type",
+                      "Onbekend"
+                  )
+                  print("Meldingstype:", record_type)
+
+          print("")
+          print("FILTERTEST VOLTOOID")
+          print("Verkeersdatabase niet gewijzigd")
           PY
