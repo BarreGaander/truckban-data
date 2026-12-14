@@ -20,7 +20,7 @@ jobs:
           python3 -m json.tool verkeersstatus.json
           python3 -m json.tool tmc_locaties.json
 
-      - name: Verkeersstatus onderzoeken
+      - name: Verkeerscategorieen en tijden verwerken
         env:
           SWISS_TRAFFIC_API_KEY: ${{ secrets.SWISS_TRAFFIC_API_KEY }}
         run: |
@@ -34,12 +34,16 @@ jobs:
           from datetime import datetime, timezone
           from collections import Counter
 
-          key = os.environ.get("SWISS_TRAFFIC_API_KEY", "").strip()
+          key = os.environ.get(
+              "SWISS_TRAFFIC_API_KEY", ""
+          ).strip()
 
           if not key:
               raise SystemExit("API-sleutel ontbreekt")
 
-          with open("tmc_locaties.json", encoding="utf-8") as file:
+          with open(
+              "tmc_locaties.json", encoding="utf-8"
+          ) as file:
               database = json.load(file)
 
           url = "https://api.opentransportdata.swiss/TDP/Soap_Datex2/TrafficSituations/Pull"
@@ -82,7 +86,9 @@ jobs:
               method="POST"
           )
 
-          with urllib.request.urlopen(request, timeout=60) as response:
+          with urllib.request.urlopen(
+              request, timeout=60
+          ) as response:
               data = response.read()
               print("HTTP-status:", response.status)
 
@@ -96,13 +102,17 @@ jobs:
           def local_name(tag):
               return tag.split("}")[-1]
 
+          def elements(element, field):
+              return [
+                  e for e in element.iter()
+                  if local_name(e.tag) == field
+              ]
+
           def values(element, field):
               return [
                   e.text.strip()
-                  for e in element.iter()
-                  if local_name(e.tag) == field
-                  and e.text
-                  and e.text.strip()
+                  for e in elements(element, field)
+                  if e.text and e.text.strip()
               ]
 
           def normalize(text):
@@ -120,18 +130,31 @@ jobs:
                   if result.tzinfo is None:
                       return None
                   return result
-              except ValueError:
+              except (ValueError, TypeError):
                   return None
 
-          tags = [local_name(e.tag) for e in root.iter()]
+          def is_revoked(record):
+              if any(
+                  v.lower() in ("true", "1")
+                  for v in values(record, "cancel")
+              ):
+                  return True
 
-          if "Fault" in tags or "payloadPublication" not in tags:
-              raise SystemExit("Ongeldige verkeerspublicatie")
+              for comment in elements(
+                  record, "generalPublicComment"
+              ):
+                  for value in values(comment, "value"):
+                      text = normalize(value).strip()
+                      if text.startswith((
+                          "aufgehoben",
+                          "revoque",
+                          "revocato",
+                          "annule",
+                          "revoked"
+                      )):
+                          return True
 
-          records = [
-              e for e in root.iter()
-              if local_name(e.tag) == "situationRecord"
-          ]
+              return False
 
           def references(record):
               results = []
@@ -143,28 +166,248 @@ jobs:
                       if e.text and e.text.strip()
                   }
 
-                  if fields.get("alertCLocationCountryCode") != "4":
+                  if fields.get(
+                      "alertCLocationCountryCode"
+                  ) != "4":
                       continue
 
-                  if fields.get("alertCLocationTableNumber") != str(database["tableNumber"]):
+                  if fields.get(
+                      "alertCLocationTableNumber"
+                  ) != str(database["tableNumber"]):
                       continue
 
-                  version = fields.get("alertCLocationTableVersion")
+                  version = fields.get(
+                      "alertCLocationTableVersion"
+                  )
 
-                  if version not in database["supportedVersions"]:
+                  if version not in database[
+                      "supportedVersions"
+                  ]:
                       continue
 
                   codes = {
                       int(code)
-                      for code in values(element, "specificLocation")
+                      for code in values(
+                          element, "specificLocation"
+                      )
                       if code.isdigit()
                   }
 
-                  results.append((version, codes, element))
+                  results.append((codes, element))
 
               return results
 
-          prepared = [(r, references(r)) for r in records]
+          def extension_values(record, field):
+              result = set(values(record, field))
+
+              for extension in elements(
+                  record, "elementEnumerationExtension"
+              ):
+                  if field in values(extension, "element"):
+                      result.update(
+                          values(extension, "value")
+                      )
+
+              return result
+
+          def categories(record):
+              result = set()
+
+              record_type = record.attrib.get(
+                  "{http://www.w3.org/2001/XMLSchema-instance}type",
+                  ""
+              ).split(":")[-1]
+
+              management = extension_values(
+                  record,
+                  "roadOrCarriagewayOrLaneManagementType"
+              )
+
+              if record_type == "MaintenanceWorks":
+                  result.add("Werkzaamheden")
+
+              if record_type == "ConstructionWorks":
+                  result.add("Bouwwerkzaamheden")
+
+              if record_type == "Accident":
+                  result.add("Ongeval")
+
+              if record_type == "AbnormalTraffic":
+                  result.add("Afwijkende verkeerssituatie")
+
+              if record_type == "WinterEquipmentManagement":
+                  result.add("Winteruitrusting")
+
+              if "roadClosed" in management:
+                  result.add("Wegafsluiting")
+
+              if "carriagewayClosures" in management:
+                  result.add("Rijbaanafsluiting")
+
+              if "overnightClosures" in management:
+                  result.add("Nachtelijke afsluiting")
+
+              if "laneClosures" in management:
+                  result.add("Rijstrookafsluiting")
+
+              if "widthRestrictionInOperation" in management:
+                  result.add("Breedtebeperking")
+
+              if "heightRestrictionInOperation" in management:
+                  result.add("Hoogtebeperking")
+
+              if "weightRestrictionInOperation" in management:
+                  result.add("Gewichtsbeperking")
+
+              if "narrowLanes" in management:
+                  result.add("Versmalde rijstroken")
+
+              if "singleAlternateLineTraffic" in management:
+                  result.add("Wisselend eenrichtingsverkeer")
+
+              if not result:
+                  result.add("Overige verkeersmelding")
+
+              return result
+
+          def source_validity(record):
+              if is_revoked(record):
+                  return "INGETROKKEN"
+
+              states = set(values(
+                  record, "validityStatus"
+              ))
+
+              if states == {"suspended"}:
+                  return "OPGESCHORT"
+
+              if states == {"active"}:
+                  return "ACTIEF VOLGENS BRON"
+
+              if states == {"definedByValidityTimeSpec"}:
+                  return "TIJDSAFHANKELIJK"
+
+              return "ONBEKEND"
+
+          def date_value(element, field):
+              found = values(element, field)
+
+              if not found:
+                  return None
+
+              if len(set(found)) != 1:
+                  raise ValueError("Meerdere tijdwaarden")
+
+              result = parse_date(found[0])
+
+              if result is None:
+                  raise ValueError("Ongeldige tijdwaarde")
+
+              return result
+
+          def time_window(record):
+              specs = elements(
+                  record, "validityTimeSpecification"
+              )
+
+              if len(specs) != 1:
+                  return "TIJD ONBEKEND"
+
+              spec = specs[0]
+
+              try:
+                  start = date_value(
+                      spec, "overallStartTime"
+                  )
+                  end = date_value(
+                      spec, "overallEndTime"
+                  )
+
+                  if start and end and end <= start:
+                      return "ONGELDIGE PERIODE"
+
+                  if end and now >= end:
+                      return "VERLOPEN PERIODE"
+
+                  if start and now < start:
+                      return "TOEKOMSTIGE PERIODE"
+
+                  if not start:
+                      return "TIJD ONBEKEND"
+
+                  if any(
+                      "recurring" in local_name(
+                          e.tag
+                      ).lower()
+                      for e in spec.iter()
+                  ):
+                      return "TERUGKERENDE PERIODE"
+
+                  if elements(spec, "exceptionPeriod"):
+                      return "UITZONDERINGSPERIODE"
+
+                  periods = elements(
+                      spec, "validPeriod"
+                  )
+
+                  if not periods:
+                      return "BINNEN HOOFDPERIODE"
+
+                  current = False
+                  future = False
+
+                  for period in periods:
+                      p_start = date_value(
+                          period, "startOfPeriod"
+                      )
+                      p_end = date_value(
+                          period, "endOfPeriod"
+                      )
+
+                      if not p_start or not p_end:
+                          return "ONVOLLEDIGE PERIODE"
+
+                      if p_end <= p_start:
+                          return "ONGELDIGE PERIODE"
+
+                      if p_start <= now < p_end:
+                          current = True
+
+                      if p_start > now:
+                          future = True
+
+                  if current:
+                      return "BINNEN TIJDSVENSTER"
+
+                  if future:
+                      return "GEPLANDE PERIODE"
+
+                  return "BUITEN TIJDSVENSTER"
+
+              except ValueError:
+                  return "TIJD ONBEKEND"
+
+          tags = [
+              local_name(e.tag)
+              for e in root.iter()
+          ]
+
+          if (
+              "Fault" in tags
+              or "payloadPublication" not in tags
+          ):
+              raise SystemExit(
+                  "Ongeldige verkeerspublicatie"
+              )
+
+          records = elements(
+              root, "situationRecord"
+          )
+
+          prepared = [
+              (record, references(record))
+              for record in records
+          ]
 
           print("API-VERBINDING GESLAAGD")
           print("Totaal verkeersrecords:", len(records))
@@ -172,7 +415,10 @@ jobs:
 
           for location in database["locations"]:
               counts = Counter()
-              traffic_types = Counter()
+              category_counts = Counter()
+              validity_counts = Counter()
+              window_counts = Counter()
+              combined = Counter()
               directions = Counter()
 
               print("")
@@ -181,173 +427,64 @@ jobs:
               for record, refs in prepared:
                   matched = [
                       element
-                      for version, codes, element in refs
+                      for codes, element in refs
                       if location["tmcCode"] in codes
                   ]
 
                   if not matched:
                       continue
 
-                  counts["Locatiecode gevonden"] += 1
+                  counts["Directe code-matches"] += 1
 
-                  comments = []
+                  validity = source_validity(record)
+                  validity_counts[validity] += 1
 
-                  for element in record.iter():
-                      if local_name(element.tag) == "generalPublicComment":
-                          comments.extend(values(element, "value"))
-
-                  text = normalize(" ".join(comments))
-
-                  revoked = (
-                      any(
-                          v.lower() in ("true", "1")
-                          for v in values(record, "cancel")
-                      )
-                      or any(
-                          normalize(word) in text
-                          for word in (
-                              "Aufgehoben:",
-                              "Révoqué:",
-                              "Revocato:"
-                          )
-                      )
-                  )
-
-                  if revoked:
-                      counts["Ingetrokken"] += 1
+                  if validity in (
+                      "INGETROKKEN", "OPGESCHORT"
+                  ):
                       continue
 
-                  starts = values(record, "overallStartTime")
-                  ends = values(record, "overallEndTime")
+                  window = time_window(record)
+                  window_counts[window] += 1
 
-                  start = parse_date(starts[0]) if starts else None
-                  end = parse_date(ends[0]) if ends else None
-
-                  if end and end <= now:
-                      counts["Verlopen"] += 1
-                      continue
-
-                  if start and start > now:
-                      counts["Toekomstige melding"] += 1
-                      continue
-
-                  if "suspended" in values(record, "validityStatus"):
-                      counts["Opgeschort"] += 1
-                      continue
-
-                  counts["Te beoordelen kandidaat"] += 1
-
-                  if not end:
-                      counts["Zonder eindtijd"] += 1
-
-                  if any(word in text for word in (
-                      "gesperrt", "geschlossen", "fermeture",
-                      "ferme", "chiuso", "chiusura"
-                  )):
-                      counts["Mogelijke afsluiting"] += 1
-
-                  if any(word in text for word in (
-                      "bauarbeiten", "baustelle",
-                      "travaux", "lavori", "cantiere"
-                  )):
-                      counts["Mogelijke werkzaamheden"] += 1
-
-                  if any(word in text for word in (
-                      "schneeketten", "chaines a neige",
-                      "catene da neve"
-                  )):
-                      counts["Mogelijke sneeuwkettingmelding"] += 1
-
-                  if any(word in text for word in (
-                      "wartezeit", "temps d'attente",
-                      "tempo di attesa"
-                  )):
-                      counts["Mogelijke wachttijd"] += 1
-
-                  traffic_types.update(
-                      values(record, "abnormalTrafficType")
-                  )
+                  for category in categories(record):
+                      category_counts[category] += 1
+                      combined[
+                          category + " / " +
+                          validity + " / " + window
+                      ] += 1
 
                   record_directions = set()
 
                   for element in matched:
                       record_directions.update(
-                          values(element, "alertCDirectionCoded")
+                          values(
+                              element,
+                              "alertCDirectionCoded"
+                          )
                       )
 
                   directions.update(record_directions)
 
-              for label, count in counts.items():
-                  print(label + ":", count)
+                  if elements(record, "validPeriod"):
+                      counts["Met geldigheidsperiode"] += 1
 
-              print("Verkeerstypen:", dict(traffic_types))
+                  if elements(record, "endOfPeriod"):
+                      counts["Met einde van periode"] += 1
+
+              print("Records:", dict(counts))
+              print("Categorieen:", dict(category_counts))
+              print("Bronstatus:", dict(validity_counts))
+              print("Tijdsvensters:", dict(window_counts))
               print("Rijrichtingcodes:", dict(directions))
 
-              if not counts:
-                  print("Geen directe locatiecode gevonden")
+              for description, count in combined.items():
+                  print(description + ":", count)
 
               print("Tunnelstatus: NOG NIET BEVESTIGD")
 
           print("")
-          print("STATUSANALYSE VOLTOOID")
-
-          print("")
-          print("UITGEBREIDE VERKEERSCATEGORIEEN")
-
-          for location in database["locations"]:
-              extensions = Counter()
-              field_names = Counter()
-              record_types = Counter()
-
-              for record, refs in prepared:
-                  if not any(
-                      location["tmcCode"] in codes
-                      for version, codes, element in refs
-                  ):
-                      continue
-
-                  record_types.update([
-                      record.attrib.get(
-                          "{http://www.w3.org/2001/XMLSchema-instance}type",
-                          "unknown"
-                      )
-                  ])
-
-                  field_names.update({
-                      local_name(e.tag)
-                      for e in record.iter()
-                  })
-
-                  for element in record.iter():
-                      if local_name(element.tag) != "elementEnumerationExtension":
-                          continue
-
-                      names = values(element, "element")
-                      categories = values(element, "value")
-
-                      for name in names:
-                          for category in categories:
-                              if (
-                                  name.isidentifier()
-                                  and category.isidentifier()
-                              ):
-                                  extensions[name + ": " + category] += 1
-
-              print("")
-              print("LOCATIE:", location["name"])
-              print("Recordtypen:", dict(record_types))
-              print("Uitgebreide categorieen:", dict(extensions))
-
-              for field, count in sorted(field_names.items()):
-                  if any(word in field.lower() for word in (
-                      "time", "period", "validity",
-                      "closure", "restriction",
-                      "maintenance", "traffic",
-                      "management", "delay", "winter"
-                  )):
-                      print(field + ":", count)
-
-          print("")
-          print("UITGEBREIDE ANALYSE VOLTOOID")
+          print("VERKEERSANALYSE VOLTOOID")
           print("Verkeersdatabase niet gewijzigd")
+          print("Data source: Federal Roads Office (FEDRO) Traffic Data Platform (TDP).")
           PY
