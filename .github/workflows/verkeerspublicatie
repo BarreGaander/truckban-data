@@ -1,0 +1,54 @@
+name: TruckBan Europe Database Publicatie
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  publicatietest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Bestanden ophalen
+        uses: actions/checkout@v6
+
+      - name: Testdatabase aanmaken
+        run: |
+          python3 <<'PY'
+          import json
+          from datetime import datetime, timezone
+
+          data = {
+              "schemaVersion": 1,
+              "test": True,
+              "updatedAt": datetime.now(timezone.utc).isoformat(),
+              "message": "Automatische databasepublicatie geslaagd"
+          }
+
+          with open(
+              "verkeersstatus-test.json",
+              "w",
+              encoding="utf-8"
+          ) as file:
+              json.dump(data, file, indent=2, ensure_ascii=False)
+
+          print("Testdatabase aangemaakt")
+          PY
+
+      - name: Testdatabase publiceren
+        run: |
+          git config user.name "TruckBan Europe"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add verkeersstatus-test.json
+
+          if git diff --cached --quiet; then
+            echo "Geen wijzigingen"
+          else
+            git commit -m "Automatische verkeerspublicatie test"
+            git push
+          fi
+
+          echo "PUBLICATIETEST VOLTOOID"
