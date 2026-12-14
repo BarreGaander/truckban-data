@@ -15,24 +15,30 @@ jobs:
       - name: Bestanden ophalen
         uses: actions/checkout@v6
 
-      - name: Verkeersdatabase controleren
-        run: python3 -m json.tool verkeersstatus.json
+      - name: Databases controleren
+        run: |
+          python3 -m json.tool verkeersstatus.json
+          python3 -m json.tool tmc_locaties.json
 
-      - name: Verkeersmeldingen analyseren
+      - name: Officiele locatiecodes koppelen
         env:
           SWISS_TRAFFIC_API_KEY: ${{ secrets.SWISS_TRAFFIC_API_KEY }}
         run: |
           python3 <<'PY'
           import os
           import gzip
+          import json
           import urllib.request
           import xml.etree.ElementTree as ET
-          import unicodedata
+          from collections import Counter
 
           key = os.environ.get("SWISS_TRAFFIC_API_KEY", "").strip()
 
           if not key:
               raise SystemExit("API-sleutel ontbreekt")
+
+          with open("tmc_locaties.json", encoding="utf-8") as file:
+              database = json.load(file)
 
           url = "https://api.opentransportdata.swiss/TDP/Soap_Datex2/TrafficSituations/Pull"
 
@@ -86,163 +92,122 @@ jobs:
           def local_name(tag):
               return tag.split("}")[-1]
 
-          tags = [local_name(e.tag) for e in root.iter()]
-
-          if "Fault" in tags or "payloadPublication" not in tags:
-              raise SystemExit("Ongeldige verkeerspublicatie")
-
-          def normalize(text):
-              text = unicodedata.normalize("NFKD", text)
-              text = "".join(
-                  c for c in text
-                  if not unicodedata.combining(c)
-              )
-              return " ".join(
-                  text.lower().replace("-", " ").split()
-              )
-
-          def values(record, field):
+          def values(element, field):
               return [
                   e.text.strip()
-                  for e in record.iter()
+                  for e in element.iter()
                   if local_name(e.tag) == field
                   and e.text
                   and e.text.strip()
               ]
 
-          locations = {
-              "Simplonpas": [
-                  "simplon", "sempione"
-              ],
-              "Gotthardtunnel": [
-                  "gotthard", "gottardo", "gothard"
-              ],
-              "San Bernardinotunnel": [
-                  "san bernardino", "s. bernardino"
-              ],
-              "Grote Sint-Bernardtunnel": [
-                  "grand saint bernard",
-                  "gran san bernardo",
-                  "grosser sankt bernhard",
-                  "grosser st. bernhard"
-              ]
-          }
+          tags = [local_name(e.tag) for e in root.iter()]
 
-          categories = {
-              "Mogelijke afsluiting": [
-                  "gesperrt", "geschlossen",
-                  "ferme", "fermeture",
-                  "chiuso", "chiusura"
-              ],
-              "Mogelijke file": [
-                  "stau", "stockender verkehr",
-                  "bouchon", "embouteillage",
-                  "coda", "traffico intenso"
-              ],
-              "Mogelijke wegwerkzaamheden": [
-                  "baustelle", "bauarbeiten",
-                  "travaux", "lavori", "cantiere"
-              ],
-              "Mogelijk ongeval": [
-                  "unfall", "accident", "incidente"
-              ],
-              "Mogelijke sneeuwkettingmelding": [
-                  "schneeketten",
-                  "chaines a neige",
-                  "catene da neve"
-              ],
-              "Mogelijke wachttijd": [
-                  "wartezeit", "temps d attente",
-                  "temps d'attente", "tempo di attesa"
-              ]
-          }
+          if "Fault" in tags or "payloadPublication" not in tags:
+              raise SystemExit("Ongeldige verkeerspublicatie")
 
           records = [
               e for e in root.iter()
               if local_name(e.tag) == "situationRecord"
           ]
 
+          def references(record):
+              results = []
+
+              for element in record.iter():
+                  fields = {
+                      local_name(e.tag): e.text.strip()
+                      for e in element
+                      if e.text and e.text.strip()
+                  }
+
+                  if fields.get("alertCLocationCountryCode") != "4":
+                      continue
+
+                  if fields.get("alertCLocationTableNumber") != str(database["tableNumber"]):
+                      continue
+
+                  version = fields.get("alertCLocationTableVersion")
+
+                  if version not in database["supportedVersions"]:
+                      continue
+
+                  codes = {
+                      int(code)
+                      for code in values(element, "specificLocation")
+                      if code.isdigit()
+                  }
+
+                  directions = values(
+                      element, "alertCDirectionCoded"
+                  )
+
+                  results.append((version, codes, directions))
+
+              return results
+
+          prepared = [(record, references(record)) for record in records]
+
           print("API-VERBINDING GESLAAGD")
           print("Totaal verkeersrecords:", len(records))
+          print("Records met herkende TMC-tabel:",
+                sum(bool(refs) for record, refs in prepared))
 
-          for name, keywords in locations.items():
-              matches = [
-                  r for r in records
-                  if any(
-                      normalize(word) in normalize(
-                          " ".join(r.itertext())
-                      )
-                      for word in keywords
-                  )
-              ]
-
-              candidates = []
+          for location in database["locations"]:
+              direct = 0
+              nearby = 0
               cancelled = 0
+              directions = Counter()
+              validity = Counter()
 
-              for record in matches:
-                  text = normalize(" ".join(record.itertext()))
+              for record, refs in prepared:
+                  direct_match = False
+                  nearby_match = False
+                  matched_directions = set()
 
-                  revoked = (
-                      any(
-                          v.lower() in ("true", "1")
-                          for v in values(record, "cancel")
-                      )
-                      or any(
-                          word in text
-                          for word in (
-                              "aufgehoben:",
-                              "revoque:",
-                              "revocato:"
-                          )
-                      )
-                  )
+                  for version, codes, dirs in refs:
+                      adjacent = location.get("adjacentCodes", [])
 
-                  if revoked:
+                      if isinstance(adjacent, dict):
+                          adjacent = adjacent.get(version, [])
+
+                      surrounding = set(adjacent)
+                      surrounding.update(location.get("segmentCodes", []))
+
+                      if location["tmcCode"] in codes:
+                          direct_match = True
+                          matched_directions.update(dirs)
+
+                      elif codes & surrounding:
+                          nearby_match = True
+
+                  if not direct_match and not nearby_match:
+                      continue
+
+                  if any(
+                      v.lower() in ("true", "1")
+                      for v in values(record, "cancel")
+                  ):
                       cancelled += 1
                       continue
 
-                  if "suspended" in values(
-                      record, "validityStatus"
-                  ):
-                      continue
-
-                  candidates.append(record)
+                  if direct_match:
+                      direct += 1
+                      directions.update(matched_directions)
+                      validity.update(values(record, "validityStatus"))
+                  else:
+                      nearby += 1
 
               print("")
-              print("LOCATIE:", name)
-              print("Gevonden records:", len(matches))
+              print("LOCATIE:", location["name"])
+              print("TMC-code:", location["tmcCode"])
+              print("Directe locatiecode-matches:", direct)
+              print("Omgeving en wegsegmenten:", nearby)
               print("Ingetrokken records:", cancelled)
-              print("Resterende kandidaten:", len(candidates))
-
-              fields = {
-                  "Starttijd": "overallStartTime",
-                  "Eindtijd": "overallEndTime",
-                  "Rijrichting": "alertCDirectionCoded",
-                  "Locatiecode": "specificLocation",
-                  "Geldigheidsstatus": "validityStatus"
-              }
-
-              for label, field in fields.items():
-                  count = sum(
-                      bool(values(r, field))
-                      for r in candidates
-                  )
-                  print(label + " beschikbaar:", count)
-
-              for label, words in categories.items():
-                  count = sum(
-                      any(
-                          normalize(word) in normalize(
-                              " ".join(r.itertext())
-                          )
-                          for word in words
-                      )
-                      for r in candidates
-                  )
-                  print(label + ":", count)
+              print("Rijrichtingcodes:", dict(directions))
+              print("Geldigheidsstatus:", dict(validity))
 
           print("")
-          print("ANALYSE VOLTOOID")
+          print("TMC-TEST VOLTOOID")
           print("Verkeersdatabase niet gewijzigd")
-          print("Bron: FEDRO Traffic Data Platform")
           PY
