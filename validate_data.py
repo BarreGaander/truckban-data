@@ -8,6 +8,14 @@ from collections import Counter
 
 ROOT = Path(__file__).resolve().parent
 COUNTRIES = {"AT", "CH", "DE", "FR", "IT"}
+# Keep the public placeholder contract in sync with the approved Android corridor catalog.
+CORRIDORS = {
+    "mont_blanc": {"FR", "IT"}, "frejus": {"FR", "IT"},
+    "simplon": {"CH", "IT"}, "gotthard": {"CH"},
+    "san_bernardino": {"CH"}, "grand_saint_bernard": {"CH", "IT"},
+    "brenner": {"AT", "IT"},
+}
+SWISS_TMC_IDS = {"simplon", "gotthard", "san_bernardino", "grand_saint_bernard"}
 def require(ok, message):
     if not ok:
         raise ValueError(message)
@@ -38,7 +46,7 @@ for day in db["days"]:
     key = country, raw_date
     require(key not in seen, "Duplicate country/day")
     seen.add(key)
-    coverage[country] += 1
+    coverage[country, raw_date[:4]] += 1
     require(type(day["replaceDay"]) is bool, "Invalid replacement flag")
     require(isinstance(day["coverage"], str) and day["coverage"].strip(), "Missing coverage statement")
     source = urlparse(day["source"])
@@ -55,18 +63,24 @@ for item in db["holidayYears"]:
     years.add(key)
     require(isinstance(item["holidays"], list), "Invalid holiday collection")
 print("Driving-restriction records:", dict(sorted(coverage.items())))
-print("Countries without day records:", sorted(COUNTRIES - coverage.keys()))
+for year in sorted({year for _, year in coverage}):
+    print("Countries without day records in", year, ":", sorted(c for c in COUNTRIES if not coverage[c, year]))
 print("Holiday year records:", len(years))
 print("Coverage omissions are not permission to drive.")
 
 traffic = read("verkeersstatus.json")
 require(traffic["schemaVersion"] == 1, "Unexpected traffic schema")
+require(set(traffic) == {"schemaVersion", "updatedAt", "locations"}, "Unexpected public traffic fields")
+require(isinstance(traffic["locations"], list), "Invalid traffic collection")
 ids = set()
 for loc in traffic["locations"]:
     require(isinstance(loc["id"], str) and loc["id"] not in ids, "Invalid or duplicate traffic location")
     ids.add(loc["id"])
-    require(set(loc["countries"]) <= COUNTRIES and loc["countries"], "Invalid traffic country")
+    require(set(loc) == {"id", "name", "countries", "status"}, "Unexpected public traffic location fields")
+    require(loc["id"] in CORRIDORS and set(loc["countries"]) == CORRIDORS[loc["id"]] and len(loc["countries"]) == len(CORRIDORS[loc["id"]]), "Invalid corridor or country mapping")
+    require(isinstance(loc["name"], str) and loc["name"].strip(), "Missing location name")
     require(loc["status"] == "UNKNOWN", "Public traffic status is not approved for live publication")
+require(ids == set(CORRIDORS), "Missing or unexpected public corridor")
 require(traffic["updatedAt"] is None, "Public traffic feed remains placeholder-only until separately approved")
 tmc = read("tmc_locaties.json")
 require(tmc["schemaVersion"] == 1 and tmc["country"] == "CH", "Invalid Swiss TMC schema")
@@ -75,6 +89,7 @@ for loc in tmc["locations"]:
     require(loc["id"] in ids and loc["id"] not in tmc_ids, "TMC location missing or duplicated")
     tmc_ids.add(loc["id"])
     require(type(loc["tmcCode"]) is int and loc["tmcCode"] > 0, "Invalid TMC code")
+require(tmc_ids == SWISS_TMC_IDS, "Missing or unexpected Swiss TMC location")
 probe = read("verkeersstatus-test.json")
 require(probe["schemaVersion"] == 1 and probe["test"] is True, "Publication probe is not explicitly test-only")
 stamp(probe["updatedAt"])
